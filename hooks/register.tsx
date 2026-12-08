@@ -129,7 +129,30 @@ function add(into: Counts, c: Counts) {
 
 // ───────────────────────── the incremental index ─────────────────────────
 
-type Rec = { ts: number; model: string; project: string; c: Counts }
+/** One hour of one model in one project: [hour start, model, project, input, output, cache write, cache read, responses]. */
+type HourRow = [number, string, string, number, number, number, number, number]
+
+/** What sessions share through $.store, so a new session reads only lines added since. */
+type SavedIndex = {
+  v: 1
+  files: Record<string, number>
+  hours: HourRow[]
+  keys: Record<string, string>
+  malformed: number
+}
+
+/** A 40-bit hash of a message id + request id: small to keep, collisions negligible. */
+function hash40(s: string): number {
+  let a = 0x811c9dc5
+  let b = 0x9747b28c
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    a = Math.imul(a ^ c, 0x01000193)
+    b = Math.imul(b ^ c, 0x5bd1e995)
+    b ^= b >>> 15
+  }
+  return (a >>> 0) * 256 + (b & 255)
+}
 type FileState = { offset: number; pending: Uint8Array | null }
 type FoundFile = { path: string; size: number; mtimeMs: number; project: string }
 
@@ -157,13 +180,14 @@ const num = (v: Num) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
 
 export class UsageIndex {
   files = new Map<string, FileState>()
-  seen = new Map<string, number>()
-  recs: Rec[] = []
+  /** message key hash -> day number it was seen on (ts / DAY) */
+  seen = new Map<number, number>()
+  hours = new Map<string, HourRow>()
   malformed = 0
   fileCount = 0
   hasLogs = false
 
-  /** Parses one JSONL line; returns false only when a usage-looking line is malformed. */
+  /** Parses one JSONL line. Lines without usage are ignored; broken ones are counted. */
   line(text: string, project: string, cutoff: number): void {
     if (text.indexOf('"usage"') < 0) return
     let o: {
@@ -183,23 +207,22 @@ export class UsageIndex {
     if (!Number.isFinite(ts)) return
     const id = o.message?.id
     const rid = o.requestId
-    const key = typeof id === 'string' && typeof rid === 'string' ? `${id}:${rid}` : null
-    if (key !== null) {
-      if (this.seen.has(key)) return
-      this.seen.set(key, ts)
+    if (typeof id === 'string' && typeof rid === 'string') {
+      const h = hash40(`${id}:${rid}`)
+      if (this.seen.has(h)) return
+      this.seen.set(h, Math.floor(ts / DAY))
     }
     if (ts < cutoff) return
-    this.recs.push({
-      ts,
-      model: modelName(typeof o.message?.model === 'string' ? o.message.model : undefined),
-      project,
-      c: [
-        num(u.input_tokens),
-        num(u.output_tokens),
-        num(u.cache_creation_input_tokens),
-        num(u.cache_read_input_tokens),
-      ],
-    })
+    const hour = Math.floor(ts / HOUR) * HOUR
+    const model = modelName(typeof o.message?.model === 'string' ? o.message.model : undefined)
+    const k = `${hour}|${model}|${project}`
+    let r = this.hours.get(k)
+    if (!r) this.hours.set(k, (r = [hour, model, project, 0, 0, 0, 0, 0]))
+    r[3] += num(u.input_tokens)
+    r[4] += num(u.output_tokens)
+    r[5] += num(u.cache_creation_input_tokens)
+    r[6] += num(u.cache_read_input_tokens)
+    r[7] += 1
   }
 
   /** Feeds a chunk of a file's bytes; complete lines are parsed, the tail kept. */
@@ -222,11 +245,55 @@ export class UsageIndex {
     }
   }
 
-  prune(cutoff: number): void {
-    if (this.recs.length && this.recs.some(r => r.ts < cutoff)) {
-      this.recs = this.recs.filter(r => r.ts >= cutoff)
+  /** Drops what is older than the window; true when anything went. */
+  prune(cutoff: number): boolean {
+    let changed = false
+    for (const [k, r] of this.hours)
+      if (r[0] < cutoff - HOUR) {
+        this.hours.delete(k)
+        changed = true
+      }
+    const oldest = Math.floor(cutoff / DAY) - 1
+    for (const [h, d] of this.seen)
+      if (d < oldest) {
+        this.seen.delete(h)
+        changed = true
+      }
+    return changed
+  }
+
+  save(): SavedIndex {
+    const files: Record<string, number> = {}
+    for (const [path, st] of this.files) files[path] = st.offset - (st.pending?.length ?? 0)
+    const byDay = new Map<number, string[]>()
+    for (const [h, d] of this.seen) {
+      let list = byDay.get(d)
+      if (!list) byDay.set(d, (list = []))
+      list.push(h.toString(36))
     }
-    for (const [k, ts] of this.seen) if (ts < cutoff - DAY) this.seen.delete(k)
+    const keys: Record<string, string> = {}
+    for (const [d, list] of byDay) keys[String(d)] = list.join(',')
+    return { v: 1, files, hours: [...this.hours.values()], keys, malformed: this.malformed }
+  }
+
+  /** Rebuilds an index from what a session saved; a broken value gives an empty one. */
+  static load(value: unknown): UsageIndex {
+    const ix = new UsageIndex()
+    const s = value as Partial<SavedIndex> | undefined
+    if (!s || s.v !== 1 || typeof s.files !== 'object' || !Array.isArray(s.hours) || typeof s.keys !== 'object')
+      return ix
+    for (const [path, offset] of Object.entries(s.files ?? {}))
+      if (typeof offset === 'number' && offset >= 0) ix.files.set(path, { offset, pending: null })
+    for (const r of s.hours)
+      if (Array.isArray(r) && r.length === 8 && typeof r[0] === 'number')
+        ix.hours.set(`${r[0]}|${r[1]}|${r[2]}`, [...r] as HourRow)
+    for (const [d, list] of Object.entries(s.keys ?? {})) {
+      const day = Number(d)
+      if (typeof list !== 'string' || !Number.isFinite(day)) continue
+      for (const k of list.split(',')) if (k) ix.seen.set(parseInt(k, 36), day)
+    }
+    ix.malformed = typeof s.malformed === 'number' ? s.malformed : 0
+    return ix
   }
 }
 
@@ -239,7 +306,7 @@ function rank(map: Map<string, Counts>): UsageRow[] {
     .sort((a, b) => totalOf(b.c, true) - totalOf(a.c, true))
 }
 
-function summarize(recs: Rec[], now: number, range: RangeId): RangeSummary {
+function summarize(rows: HourRow[], now: number, range: RangeId): RangeSummary {
   const buckets: UsageRow[] = []
   const index = new Map<string, UsageRow>()
   let from: number
@@ -284,19 +351,21 @@ function summarize(recs: Rec[], now: number, range: RangeId): RangeSummary {
   const projects = new Map<string, Counts>()
   const total = zero()
   let messages = 0
-  for (const r of recs) {
-    if (r.ts < from || r.ts > now + HOUR) continue
-    const b = index.get(keyOf(r.ts))
+  for (const r of rows) {
+    const ts = r[0]
+    if (ts < from || ts > now + HOUR) continue
+    const b = index.get(keyOf(ts))
     if (!b) continue
-    add(b.c, r.c)
-    add(total, r.c)
-    messages++
-    let m = models.get(r.model)
-    if (!m) models.set(r.model, (m = zero()))
-    add(m, r.c)
-    let p = projects.get(r.project)
-    if (!p) projects.set(r.project, (p = zero()))
-    add(p, r.c)
+    const c: Counts = [r[3], r[4], r[5], r[6]]
+    add(b.c, c)
+    add(total, c)
+    messages += r[7]
+    let m = models.get(r[1])
+    if (!m) models.set(r[1], (m = zero()))
+    add(m, c)
+    let p = projects.get(r[2])
+    if (!p) projects.set(r[2], (p = zero()))
+    add(p, c)
   }
   const title = range === '24h' ? 'last 24 hours' : range === '7d' ? 'last 7 days' : 'last 30 days'
   return {
@@ -311,12 +380,13 @@ function summarize(recs: Rec[], now: number, range: RangeId): RangeSummary {
 }
 
 export function snapshotOf(ix: UsageIndex, now: number, isPartial: boolean): UsageSnapshot {
+  const rows = [...ix.hours.values()]
   return {
     generatedAt: now,
     ranges: {
-      '24h': summarize(ix.recs, now, '24h'),
-      '7d': summarize(ix.recs, now, '7d'),
-      '30d': summarize(ix.recs, now, '30d'),
+      '24h': summarize(rows, now, '24h'),
+      '7d': summarize(rows, now, '7d'),
+      '30d': summarize(rows, now, '30d'),
     },
     files: ix.fileCount,
     malformed: ix.malformed,
@@ -374,8 +444,15 @@ export function toCsv(s: RangeSummary): string {
 
 // ───────────────────────── the refresh loop ─────────────────────────
 
+const STORE_KEY = 'index-v1'
+const STORE_MAX = 3_600_000 // the store holds 4 MiB in all
+
 /** Set at session.start: starts a refresh, or queues one behind the running one. */
 let kick: () => void = () => {}
+/** Set at session.start: starts a refresh unless one is running. */
+let kickIfIdle: () => void = () => {}
+/** Whether the panel is open in this session: the minute timer only reads logs while it is. */
+let isPaneOpen = false
 let home = ''
 
 // ───────────────────────── drawing ─────────────────────────
@@ -456,9 +533,31 @@ function textBars(s: RangeSummary, v: UsageView, width: number): string[] {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    const ix = new UsageIndex()
+    let ix = new UsageIndex()
+    /** The store version `ix` was loaded from or saved as; -1 forces a reload. */
+    let heldVersion = -1
     let running = false
     let again = false
+
+    /** Shares the index with other sessions; false when another session saved first. */
+    const save = async (): Promise<boolean> => {
+      try {
+        const data = ix.save()
+        if (JSON.stringify(data).length > STORE_MAX) return true // too big to share: this session keeps it
+        const res = (await $.store.set(STORE_KEY, data, { ifVersion: heldVersion < 0 ? 0 : heldVersion })) as {
+          isSet: boolean
+          version: number
+        }
+        if (res.isSet) {
+          heldVersion = res.version
+          return true
+        }
+        heldVersion = -1
+        return false
+      } catch {
+        return true // the store is busy: try again next refresh
+      }
+    }
 
     const scanOnce = async () => {
       const now = await $.clock.now()
@@ -467,6 +566,17 @@ export const register: Register = on => {
         if (!home) home = (await $.env.get('HOME')) ?? ''
         const root = `${home}/.claude/projects`
         const homePrefix = home.replace(/[^A-Za-z0-9]/g, '-') + '-'
+
+        // pick up what this or another session already read
+        try {
+          const held = (await $.store.get(STORE_KEY, { isVersioned: true })) as { value: unknown; version: number }
+          if (held.version !== heldVersion) {
+            ix = UsageIndex.load(held.value)
+            heldVersion = held.version
+          }
+        } catch {
+          // the store is busy: go on with what this session has
+        }
 
         // find every *.jsonl under the projects folder
         let top: Awaited<ReturnType<typeof $.fs.list>> | null = null
@@ -526,6 +636,7 @@ export const register: Register = on => {
         let bytesDone = 0
         let lastTick = now
         let lastSnap = now
+        let lastSave = now
         for (const f of todo) {
           const st = ix.files.get(f.path)!
           while (st.offset < f.size) {
@@ -552,9 +663,17 @@ export const register: Register = on => {
               lastSnap = t
               await update($, snapshotAtom, () => snapshotOf(ix, t, true))
             }
+            if (t - lastSave > 20_000) {
+              lastSave = t
+              if (!(await save())) {
+                again = true // another session got further: carry on from theirs
+                return
+              }
+            }
           }
         }
-        ix.prune(cutoff)
+        const pruned = ix.prune(cutoff)
+        if ((bytesDone > 0 || pruned || heldVersion <= 0) && !(await save())) again = true
         const done = await $.clock.now()
         await update($, snapshotAtom, () => snapshotOf(ix, done, false))
         await update($, scanAtom, () => ({ isScanning: false, bytesDone: bytesTotal, bytesTotal, lastUpdated: done }))
@@ -572,31 +691,47 @@ export const register: Register = on => {
       running = true
       void (async () => {
         try {
+          let passes = 0
           do {
             again = false
             await scanOnce()
-          } while (again)
+          } while (again && ++passes < 4)
         } finally {
           running = false
         }
       })()
     }
 
+    kickIfIdle = () => {
+      if (!running) kick()
+    }
+
     await $.command.register({
       name: 'token-usage',
-      description: 'Open the Claude Code token usage panel',
+      description: 'Open the Claude Code token usage panel (add "mini" for a small floating widget)',
+      argumentHint: '[mini]',
     })
-    $.clock.every(REFRESH_MS, () => kick())
-    kick()
-    void $.ui.open({ id: PANE, title: 'Token usage' })
+    // nothing is read until the panel is opened; then once a minute while it stays open
+    $.clock.every(REFRESH_MS, () => {
+      if (isPaneOpen) kick()
+    })
     return next(e)
   })
 
-  on('command.run', { command: 'token-usage' }, async $ => {
+  on('command.run', { command: 'token-usage' }, async ($, e) => {
+    const isMini = /^(mini|widget|small)$/i.test(e.args.trim())
     kick()
-    await $.ui.open({ id: PANE, title: 'Token usage' })
-    return { text: 'Token usage panel opened.' }
+    const opened = await $.ui.open(
+      isMini ? { id: PANE, title: 'Token usage', placement: 'widget' } : { id: PANE, title: 'Token usage' },
+    )
+    isPaneOpen = opened.isPlaced
+    return { text: isMini ? 'Token usage opened as a small widget.' : 'Token usage panel opened.' }
   })
+
+  on('ui.close', async ($, e, next) => {
+    if (e.id === PANE) isPaneOpen = false
+    return next(e)
+  }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Progress } = $.ui.resolve(e)
@@ -605,6 +740,9 @@ export const register: Register = on => {
     const snap = await read($, snapshotAtom)
     const scan = await read($, scanAtom)
     const cols = e.props.bodyColumns ?? 60
+    // drawn means open: the app may also bring back a panel left open earlier
+    isPaneOpen = true
+    if (!snap || Date.now() - snap.generatedAt > 2 * REFRESH_MS) kickIfIdle()
 
     if (!snap) {
       return (
@@ -642,10 +780,15 @@ export const register: Register = on => {
 
     if (e.props.placement === 'widget') {
       return (
-        <Box flexDirection="column" padding={1}>
+        <Box flexDirection="column" paddingX={1}>
           <Text dimColor>Claude Code tokens · {s.title}</Text>
           <Text size="title" weight="bold">
             {fmt(total)}
+          </Text>
+          <Text dimColor>
+            {KINDS.slice(0, shown)
+              .map((k, i) => `${k.toLowerCase()} ${fmt(s.total[i]!)}`)
+              .join(' · ')}
           </Text>
         </Box>
       )

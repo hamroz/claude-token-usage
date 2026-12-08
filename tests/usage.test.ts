@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { UsageIndex, berlinOffset, dayKey, fmt, modelName, projectName, snapshotOf, toCsv, toMarkdown } from '../hooks/register.tsx'
+import { UsageIndex, berlinOffset, dayKey, fmt, modelName, projectName, snapshotOf, toCsv, toMarkdown } from '../hooks/register'
 
 const enc = new TextEncoder()
 const line = (o: object) => JSON.stringify(o) + '\n'
@@ -29,7 +29,7 @@ test('parses, de-duplicates, skips malformed lines and groups by Berlin day', as
   // split mid-line to prove the tail is carried over
   ix.feed('a', bytes.subarray(0, 50), 'proj', 0)
   ix.feed('a', bytes.subarray(50), 'proj', 0)
-  expect(ix.recs.length).toBe(2)
+  expect([...ix.hours.values()].reduce((a, r) => a + r[7], 0)).toBe(2)
   expect(ix.malformed).toBe(1)
   const snap = snapshotOf(ix, now, false)
   const days = snap.ranges['7d'].buckets
@@ -52,4 +52,22 @@ test('helpers', async () => {
   expect(modelName('claude-opus-4-20250514')).toBe('Opus 4')
   expect(projectName('-Users-me-work-app--claude-worktrees-x-1', '-Users-me-')).toBe('work-app')
   expect(projectName('-Users-me', '-Users-me-')).toBe('~')
+})
+
+test('the saved index comes back the same, and still de-duplicates', async () => {
+  const ix = new UsageIndex()
+  ix.files.set('a', { offset: 0, pending: null })
+  const now = Date.parse('2026-12-08T16:00:00Z')
+  const first = line(msg('m1', 'r1', '2026-12-08T10:00:00Z', 'claude-opus-5-5', [1, 2, 3, 4]))
+  const tail = '{"partial":'
+  const bytes = enc.encode(first + tail)
+  ix.files.get('a')!.offset = bytes.length
+  ix.feed('a', bytes, 'proj', 0)
+  const saved = JSON.parse(JSON.stringify(ix.save()))
+  expect(saved.files.a).toBe(enc.encode(first).length) // the unfinished line is read again later
+  const back = UsageIndex.load(saved)
+  back.files.set('b', { offset: 0, pending: null })
+  back.feed('b', enc.encode(first), 'other', 0) // the same response copied into another file
+  expect(snapshotOf(back, now, false).ranges['24h'].total).toEqual([1, 2, 3, 4])
+  expect(UsageIndex.load({ junk: true }).hours.size).toBe(0)
 })
