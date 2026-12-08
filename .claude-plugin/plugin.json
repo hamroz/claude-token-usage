@@ -1,0 +1,11 @@
+{
+  "name": "token-usage",
+  "version": "0.1.0",
+  "description": "Side panel with your Claude Code token usage (24h / 7 days / 30 days), read from local session logs",
+  "types": "./types/index.d.ts",
+  "license": "MIT",
+  "author": {
+    "name": "hamroz"
+  },
+  "repository": "https://github.com/hamroz/claude-token-usage"
+}
